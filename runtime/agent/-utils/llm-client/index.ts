@@ -1,7 +1,4 @@
-import type { NormalizedUsage } from '@/shared/usage';
-
 import type {
-  ChatToolCall,
   ChatApiMessage,
   ChatAssistantMessage,
 } from '@/shared/stage-tools';
@@ -9,40 +6,85 @@ import type {
 import OpenAI from "openai";
 import config from "@/agent/config";
 
-import { normalizeUsage } from "@/shared/usage";
 import { STAGE_TOOLS } from "@/shared/stage-tools";
 
+import { effectiveApiKey, normalizeLlmBaseUrl, openAiFetch } from "../llm-transport";
+
+import { withLlmCallRetry } from './-retry';
 import * as Utils from "./-utils";
 
-type TMeta = {
-  requestId: string;
-  sessionId: string;
+export type TStagehandProxyCompletionInput = {
+  apiBaseUrl?: string;
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
+  model?: string;
+  modelOverride?: string;
+  temperature?: number;
+  tool_choice?: OpenAI.Chat.Completions.ChatCompletionToolChoiceOption;
+  tools?: OpenAI.Chat.Completions.ChatCompletionTool[];
 };
 
-type UsageEmitPayload = {
-  chatMessages?: { content?: unknown; role: string; toolCallIndex?: number; usageDelta?: unknown }[];
-  model: string;
-  durationMs: number;
-  requestId: string;
-  sessionId: string;
-  thinkingMode: boolean;
-  usage: NormalizedUsage;
+export const resolveNestedModelForStagehandProxy = (
+  requested?: string,
+  override?: string,
+) => {
+  const raw = (override?.trim() || requested || config.model).trim();
+
+  if (!raw) return config.model;
+
+  const withoutProvider = raw.includes("/") ? raw.slice(raw.indexOf("/") + 1) : raw;
+
+  return withoutProvider || config.model;
 };
 
-let usageEmitter: ((payload: UsageEmitPayload) => void) | null = null;
+export const buildStagehandProxyLlmCreateParams = (
+  input: TStagehandProxyCompletionInput,
+) => ({
+  messages: input.messages,
+  model: resolveNestedModelForStagehandProxy(input.model, input.modelOverride),
+  stream: false as const,
+  thinking: { type: "disabled" as const },
+  ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+  ...(input.tools?.length
+    ? {
+        tool_choice: input.tool_choice ?? "auto",
+        tools: input.tools,
+      }
+    : {}),
+});
 
-export const getEmitter = () => usageEmitter;
-
-export const setUsageEmitter = (fn: ((payload: UsageEmitPayload) => void) | null) => {
-  usageEmitter = fn;
-};
+const createClient = (apiBaseUrl?: string) =>
+  new OpenAI({
+    apiKey: effectiveApiKey(),
+    baseURL: normalizeLlmBaseUrl(apiBaseUrl || config.apiBaseUrl),
+    fetch: openAiFetch({ providerDomain: config.providerDomain }),
+    maxRetries: 0,
+  });
 
 export const chatWithTools = async (
   messages: ChatApiMessage[],
   options?: { temperature?: number },
-): Promise<ChatAssistantMessage> => {
-  return await _chat(messages, { allowTools: true, ...options });
-};
+): Promise<ChatAssistantMessage> =>
+  withLlmCallRetry(() => _chat(messages, { allowTools: true, ...options }));
+
+export const chatCompletionForStagehandProxy = async (
+  input: TStagehandProxyCompletionInput,
+): Promise<OpenAI.Chat.Completions.ChatCompletion> =>
+  withLlmCallRetry(async () => {
+    if (!config.providerDomain) {
+      throw new Error("LLM_PROVIDER_DOMAIN is required for llm-proxy calls");
+    }
+
+    const client = createClient(input.apiBaseUrl);
+    const response = await client.chat.completions.create(
+      buildStagehandProxyLlmCreateParams(input) as any,
+    );
+
+    if (!response.choices?.[0]?.message) {
+      throw new Error("LLM API returned no message");
+    }
+
+    return response;
+  });
 
 const _chat = async (
   messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
@@ -52,6 +94,10 @@ const _chat = async (
   } = {},
 ) => {
   try {
+    if (!config.providerDomain) {
+      throw new Error("LLM_PROVIDER_DOMAIN is required for llm-proxy calls");
+    }
+
     const response = await _client.chat.completions.create({
       messages,
       model: config.model,
@@ -66,17 +112,17 @@ const _chat = async (
 
       thinking: { type: config.thinkingMode ? "enabled" : "disabled" },
     } as any);
-    
+
     const message = response.choices?.[0]?.message || null;
-  
+
     if (!message) {
       throw new Error("LLM API returned no message");
     }
-  
+
     const content = Utils.getContentText(message.content);
     const reasoning_content = Utils.getReasoningText(message);
     const tool_calls = Utils.normalizeToolCalls(message.tool_calls);
-  
+
     return {
       content,
       response,
@@ -90,21 +136,4 @@ const _chat = async (
   }
 };
 
-const _client = new OpenAI({
-  apiKey: config.apiKey || "sk-no-auth-required",
-  baseURL: config.apiBaseUrl,
-
-  fetch: (() => {
-    if (config.apiKey) return fetch;
-
-    return async (input: RequestInfo | URL, init?: RequestInit) => {
-      const headers = new Headers(init?.headers || {});
-      headers.delete("authorization");
-
-      return fetch(input, {
-        ...init,
-        headers,
-      });
-    };
-  })(),
-});
+const _client = createClient();

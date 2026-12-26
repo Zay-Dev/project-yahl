@@ -1,58 +1,112 @@
 import type { OpenAI } from 'openai';
-import type { StageEnvelope, SetContextToolCallEnvelope } from '@/shared/stage-contract';
-import type { ChatToolCall } from '@/shared/stage-tools';
+
+import type { TModelResponseTag } from '../model-response-tags.js';
+import type { ChatApiMessage } from '../stage-tools.js';
 
 import { EventEmitter } from 'events';
 
+import type { StageExecutionMeta } from '../transport';
+import type { AskUserBatchToolArguments } from '../ask-user-batch';
+import type { YahlStage } from '../yahl-stage';
+
 export type TModelResponse = OpenAI.Chat.Completions.ChatCompletion & {
-  thinkingMode: boolean;
   durationMs: number;
+  tags?: TModelResponseTag[];
+  thinkingMode: boolean;
 };
 
-type TRuntimeContext = {
+export type TStorage = {
+  context: Map<string, unknown>;
+  types: Map<string, unknown>;
+};
+
+type TNormalizedStorage = {
   context: Record<string, unknown>;
-  stage: Record<string, unknown>;
   types: Record<string, unknown>;
 };
 
+export type TLoopMetaKind = 'warmup' | 'for' | 'while';
+
+export type TLoopMeta = {
+  arraySnapshot: unknown[];
+  index: number;
+  indexName?: string;
+  kind?: TLoopMetaKind;
+  remainingBashCalls?: number;
+  remainingTurns?: number;
+  temperature?: number;
+  value: unknown;
+};
+
+export type TChatToolCall = {
+  function: {
+    arguments: string;
+    name: string;
+  };
+  id: string;
+  type: "function";
+};
+
+export type TToolCallResult = {
+  hasError: boolean;
+  result: string;
+  newStorage?: TStorage;
+};
+
+export type TToolCallResultWire = TToolCallResult & {
+  toolCallId?: string;
+};
+
+export type TLocalToolResultEnvelope = {
+  hasError: boolean;
+  result: string;
+  toolCallId: string;
+};
+
+export type TAskUserBatchResumeAnswer = {
+  answerValue: number | string | string[];
+  freeText?: string;
+  questionRef: string;
+  selectedLabels?: string[];
+  selectedOptionIds?: string[];
+};
+
+export type TAskUserResumeFrom = {
+  batch: AskUserBatchToolArguments;
+  batchAnswers: TAskUserBatchResumeAnswer[];
+  modelResponses: TModelResponse[];
+  pendingToolCallId: string;
+  toolCalls: TChatToolCall[];
+};
+
 export type TRequestEnvelope = {
+  context: TStorage;
+  contextAfter?: TStorage;
+  parsedStageIndex?: number;
+  prefixMessages?: ChatApiMessage[];
   requestId: string;
-  context: TRuntimeContext;
-  currentStage: string;
-  contextAfter?: TRuntimeContext;
+  resumeFrom?: TAskUserResumeFrom;
+  stage: YahlStage;
+  systemAppend?: string;
   temperature?: number;
 };
 
-export type TStageExecutionMeta = {
-  loopRef?: {
-    arraySnapshot: unknown[];
-    index: number;
-    value: unknown;
-  };
-  runtimeRef: {
-    generatedLine: number;
-  };
-  sourceRef: {
-    filePath: string;
-    line: number;
-    text: string;
-  };
-  stageId: string;
-  stageIndex: number;
-  stageTextHash: string;
-};
-
 interface IPublisherEventMap {
-  toolCall: [envelope: { requestId: string, toolCalls: ChatToolCall[] }];
+  toolCall: [envelope: { requestId: string, toolCalls: TChatToolCall[] }];
+  toolCallResult: [envelope: { requestId: string; result: string; toolCallId: string }];
   modelResponse: [envelope: { requestId: string, response: TModelResponse }];
   pushRequest: [envelope: {
-    context: TRuntimeContext;
-    currentStage: string;
-    meta: TStageExecutionMeta;
+    agentMeta?: import('@project-yahl/shared/yahl/types').TStageAgentMeta;
+    context: TNormalizedStorage;
+    executionMeta?: StageExecutionMeta;
+    loopMeta?: TLoopMeta;
+    parsedStageIndex?: number;
     requestId: string;
+    sourceStartLine?: number;
+    stage: YahlStage;
     temperature?: number;
   }];
-  stageFinish: [envelope: { contextAfter: unknown; requestId: string }];
+  stageFinish: [envelope: { contextAfter: TNormalizedStorage; requestId: string }];
 }
 
 export class PublisherEmitter extends EventEmitter<IPublisherEventMap> { }
@@ -68,24 +122,57 @@ export interface IPublisher extends IBase {
   once: EventEmitter<IPublisherEventMap>['once'];
   emit: EventEmitter<IPublisherEventMap>['emit'];
 
-  emitStageFinish: (envelope: { contextAfter: unknown; requestId: string }) => void;
+  drainRequestQueue: () => Promise<number>;
+
+  emitStageFinish: (envelope: {
+    contextAfter: TStorage | Record<string, unknown>;
+    requestId: string;
+  }) => void;
+
+  pushToolCallResult: (requestId: string, result: TToolCallResult) => Promise<void>;
 
   pushRequest: (
-    context: TRuntimeContext,
-    currentStage: string,
-    meta: TStageExecutionMeta,
-    contextAfter?: Partial<TRuntimeContext | undefined>,
-    temperature?: number,
-  ) => Promise<{ requestId: string, envelope: StageEnvelope }>;
+    context: TStorage,
+    stage: YahlStage,
+    requestId: string,
+    options?: {
+      agentMeta?: import('@project-yahl/shared/yahl/types').TStageAgentMeta,
+      contextAfter?: TStorage | undefined,
+      executionMeta?: StageExecutionMeta,
+      loopMeta?: TLoopMeta | undefined,
+      parsedStageIndex?: number,
+      persistedStage?: YahlStage,
+      prefixMessages?: ChatApiMessage[],
+      resumeFrom?: TAskUserResumeFrom,
+      skipStageCreate?: boolean,
+      sourceStartLine?: number,
+      systemAppend?: string,
+      temperature?: number,
+    },
+  ) => Promise<{
+    disposeWait: () => void;
+    wait: () => Promise<{ bashCalls?: number; turns?: number } | void>,
+    getWaitForToolCall: (
+      callback: (toolCall: TChatToolCall) => Promise<TToolCallResult>
+    ) => {
+      wait: () => Promise<void>;
+      dispose: () => void;
+    },
+  }>;
 }
 
 export interface ISubscriber extends IBase {
   waitForRequest: () => Promise<TRequestEnvelope | null>;
 
   getReply: (requestId: string) => {
-    reply: (envelope: StageEnvelope) => Promise<void>;
     error: (error: Error) => Promise<void>;
 
+    end: (usage?: { bashCalls?: number; turns?: number }) => Promise<any>;
     onModelResponse: (response: TModelResponse) => Promise<void>;
+    reportLocalToolCall: (
+      toolCall: TChatToolCall,
+      result: Pick<TToolCallResult, 'hasError' | 'result'>,
+    ) => Promise<void>;
+    toolCall: (toolCalls: TChatToolCall) => Promise<TToolCallResult>;
   };
 }

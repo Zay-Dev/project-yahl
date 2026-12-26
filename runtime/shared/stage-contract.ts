@@ -1,7 +1,10 @@
-import { parseA2uiPlanV1, type A2uiPlanV1 } from "./a2ui-plan";
+import { parseAskUserBatchToolArguments } from './ask-user-batch';
 
-export const CONTEXT_SCOPES = ["global", "stage", "types"] as const;
-export const CONTEXT_SET_OPERATIONS = ["set", "extend"] as const;
+import type { AskUserBatchToolArguments } from './ask-user-batch';
+import type { YahlStage } from "./yahl-stage";
+
+export const CONTEXT_SCOPES = ["global", "types"] as const;
+export const CONTEXT_SET_OPERATIONS = ["set"] as const;
 export const RUNTIME_BUCKETS = ["context", "stage", "types"] as const;
 export const STAGE_ENVELOPE_TYPES = ["result", "tool_call"] as const;
 
@@ -17,20 +20,30 @@ export type StageContextPayload = {
 };
 
 export type StageSessionInput = {
-  context: StageContextPayload;
-  currentStage: string;
+  stage: YahlStage;
   temperature?: number;
+  context: {
+    context: Map<string, unknown>;
+    types: Map<string, unknown>;
+  };
+};
+
+export type TStageUsage = {
+  bashCalls: number;
+  turns: number;
 };
 
 export type StageResultEnvelope = {
+  bashCalls?: number;
   output: string;
+  turns?: number;
   type: "result";
 };
 
 export type SetContextToolCallEnvelope = {
   arguments: {
     key: string;
-    operation: ContextSetOperation;
+    operation?: ContextSetOperation;
     scope: ContextScope;
     value: unknown;
   };
@@ -38,56 +51,25 @@ export type SetContextToolCallEnvelope = {
   type: "tool_call";
 };
 
-export type RagToolCallEnvelope = {
+export type ExtendContextToolCallEnvelope = {
   arguments: {
-    lookingFor: string;
-    chunkSize: number;
-    tmp_file_path: string;
-    byteLength: number;
-    context_key: string;
+    key: string;
+    scope: ContextScope;
+    value: unknown;
   };
-  tool: "rag";
+  tool: "extend_context";
   type: "tool_call";
 };
 
 export type AskUserToolCallEnvelope = {
-  arguments: {
-    allowMultiple?: boolean;
-    description?: string;
-    kind: "multipleChoice";
-    maxChoices?: number;
-    minChoices?: number;
-    options: {
-      description?: string;
-      id: string;
-      label: string;
-    }[];
-    title: string;
-    version: "askUser.v1";
-  };
+  arguments: AskUserBatchToolArguments;
   tool: "ask_user";
   type: "tool_call";
 };
 
-export type RenderA2uiPlanToolCallEnvelope = {
-  arguments: {
-    dataRef: {
-      key: string;
-      scope: ContextScope;
-    };
-    mode: "append" | "replace";
-    plan: A2uiPlanV1;
-    surfaceId?: string;
-    version: "renderA2uiPlan.v1";
-  };
-  tool: "render_a2ui_plan";
-  type: "tool_call";
-};
-
 export type StageToolCallEnvelope = SetContextToolCallEnvelope |
-  RagToolCallEnvelope |
-  AskUserToolCallEnvelope |
-  RenderA2uiPlanToolCallEnvelope;
+  ExtendContextToolCallEnvelope |
+  AskUserToolCallEnvelope;
 
 export type StageEnvelope = StageResultEnvelope |
   StageToolCallEnvelope[] |
@@ -103,9 +85,6 @@ const isSetOperation = (value: unknown): value is ContextSetOperation =>
   typeof value === "string" &&
   CONTEXT_SET_OPERATIONS.includes(value as ContextSetOperation);
 
-const isRenderMode = (value: unknown): value is RenderA2uiPlanToolCallEnvelope["arguments"]["mode"] =>
-  value === "append" || value === "replace";
-
 const parseToolCallEnvelope = (item: unknown): StageToolCallEnvelope | null => {
   if (!isRecord(item)) return null;
   if (item.type !== "tool_call") return null;
@@ -115,88 +94,18 @@ const parseToolCallEnvelope = (item: unknown): StageToolCallEnvelope | null => {
 
   if (
     item.tool === "ask_user" &&
-    typeof parsedArgs.version === "string" &&
-    parsedArgs.version === "askUser.v1" &&
-    parsedArgs.kind === "multipleChoice" &&
+    (parsedArgs.version === undefined || parsedArgs.version === "askUserBatch.v1") &&
+    typeof parsedArgs.batchId === "string" &&
     typeof parsedArgs.title === "string" &&
-    Array.isArray(parsedArgs.options)
+    Array.isArray(parsedArgs.questions)
   ) {
+    const batch = parseAskUserBatchToolArguments(JSON.stringify(parsedArgs));
+
+    if (!batch) return null;
+
     return {
-      arguments: {
-        allowMultiple: Boolean(parsedArgs.allowMultiple),
-        description:
-          typeof parsedArgs.description === "string" ? parsedArgs.description : undefined,
-        kind: "multipleChoice",
-        maxChoices:
-          typeof parsedArgs.maxChoices === "number" ? parsedArgs.maxChoices : undefined,
-        minChoices:
-          typeof parsedArgs.minChoices === "number" ? parsedArgs.minChoices : undefined,
-        options: parsedArgs.options
-          .filter((option) => option && typeof option === "object")
-          .map((option: any) => ({
-            description: typeof option.description === "string" ? option.description : undefined,
-            id: String(option.id || ""),
-            label: String(option.label || ""),
-          }))
-          .filter((option) => option.id && option.label),
-        title: parsedArgs.title,
-        version: "askUser.v1",
-      },
+      arguments: batch,
       tool: "ask_user",
-      type: "tool_call",
-    };
-  }
-
-  if (item.tool === "render_a2ui_plan" && parsedArgs.version === "renderA2uiPlan.v1") {
-    const dr = parsedArgs.dataRef;
-    const planParsed = parseA2uiPlanV1(parsedArgs.plan);
-    const mode = parsedArgs.mode;
-    const parsedMode = mode === undefined ? "replace" : mode;
-    if (
-      isRecord(dr) &&
-      isScope(dr.scope) &&
-      typeof dr.key === "string" &&
-      dr.key.trim() &&
-      planParsed &&
-      isRenderMode(parsedMode)
-    ) {
-      return {
-        arguments: {
-          dataRef: { key: dr.key.trim(), scope: dr.scope },
-          mode: parsedMode,
-          plan: planParsed,
-          surfaceId: typeof parsedArgs.surfaceId === "string" ? parsedArgs.surfaceId.trim() : undefined,
-          version: "renderA2uiPlan.v1",
-        },
-        tool: "render_a2ui_plan",
-        type: "tool_call",
-      };
-    }
-    return null;
-  }
-
-  if (
-    item.tool === "rag" &&
-    typeof parsedArgs.lookingFor === "string" &&
-    typeof parsedArgs.chunkSize === "number" &&
-    typeof parsedArgs.tmp_file_path === "string" &&
-    typeof parsedArgs.byteLength === "number" &&
-    typeof parsedArgs.context_key === "string" &&
-    !!parsedArgs.lookingFor.trim() &&
-    parsedArgs.chunkSize > 0 &&
-    !!parsedArgs.tmp_file_path.trim() &&
-    parsedArgs.byteLength > 0 &&
-    !!parsedArgs.context_key.trim()
-  ) {
-    return {
-      arguments: {
-        lookingFor: parsedArgs.lookingFor,
-        chunkSize: parsedArgs.chunkSize,
-        tmp_file_path: parsedArgs.tmp_file_path,
-        byteLength: parsedArgs.byteLength,
-        context_key: parsedArgs.context_key,
-      },
-      tool: "rag",
       type: "tool_call",
     };
   }
@@ -216,6 +125,23 @@ const parseToolCallEnvelope = (item: unknown): StageToolCallEnvelope | null => {
         value: parsedArgs.value,
       },
       tool: "set_context",
+      type: "tool_call",
+    };
+  }
+
+  if (
+    item.tool === "extend_context" &&
+    isScope(parsedArgs.scope) &&
+    typeof parsedArgs.key === "string" &&
+    parsedArgs.key.trim()
+  ) {
+    return {
+      arguments: {
+        key: parsedArgs.key,
+        scope: parsedArgs.scope,
+        value: parsedArgs.value,
+      },
+      tool: "extend_context",
       type: "tool_call",
     };
   }

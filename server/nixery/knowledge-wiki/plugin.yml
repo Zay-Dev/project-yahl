@@ -1,0 +1,18 @@
+name: Knowledge Wiki
+description: Read/write curated knowledge corpus for knowledge manager
+skills:
+  - SKILLS/nixery
+  - SKILLS/nixery-get-knowledge
+  - SKILLS/nixery-search-knowledge
+  - SKILLS/nixery-list-knowledge-pages
+  - SKILLS/nixery-dedup-knowledge
+  - SKILLS/nixery-resolve-topic
+  - SKILLS/submit-knowledge-observation
+  - SKILLS/resolve-errors-with-knowledge
+  - SKILLS/worth-persisting-knowledge
+  - SKILLS/knowledge-wiki-style
+  - SKILLS/locate-knowledge
+  - SKILLS/analyze-additional-instruction
+prompts:
+  - prompts/nixery.md
+  - prompts/knowledge-persist.md

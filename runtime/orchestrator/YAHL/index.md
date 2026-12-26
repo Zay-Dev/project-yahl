@@ -1,6 +1,6 @@
 # YAHL (Yet Another High-level Language)
 
-YAHL is a new language that allow developer to write pseudo code to communicate with AI.
+YAHL is a language for writing pseudo-code that the stage agent executes. Orchestrator YAML schema (`loopSetup`, `whileSetup`, `warmUp`, `nixeryRun`, `verify`, VM stages) lives in the handbook — not here.
 
 ### Syntaxes
 
@@ -24,30 +24,36 @@ Syntax of "*some_text(...args)" is a virtual function, that means
 5. the variable name to store the result can also provide context of the purpose of the virtual function, e.g. const newest_news = *... // means it is very likely to skip out dated news
 6. after analyzing the purpose and args of the virtual function, generate bash command for the user to execute
 
+Context persistence:
+- `*set_context(key, …)` → `set_context` tool (overwrite)
+- `*extend_context(key, value: item)` → `extend_context` tool (append onto arrays)
+
 examples:
-- const decision = *ask_user(a2ui, [multipleChoice], choose_scope) means emit runtime `ask_user` tool arguments with `version:"askUser.v1"` and `kind:"multipleChoice"`
+- const decision = *ask_user(a2ui, [multipleChoice], choose_scope) means emit runtime `ask_user` tool arguments with `version:"askUserBatch.v1"` and a `questions` array
 - const sum = *sum([1,3,5,6,10]) means get the sum of the args (1+3+5+6+10)
 - const filtered = *filter([1,3,2,5,6,3,2,692345,3], even_number) means find the even numbers in the array
 - const filtered = *filter([1,3,2,5,6,3,2,692345,3], even_number, new Set() as Array) means find the even numbers in the array, remove all duplicated numbers ('2' should show only one time in the result)
-- const html = *browse_or_curl('https://x.com') means getting the html from x.com
+- const page = *browse('https://x.com') means fetch page content via `/stagehand(goto, url)` then `/stagehand(extract, ...)`
 
 #### /skill(...args)
 
 Syntax of "/skill(...args)" is a skill, that means
-1. search SKILLS/ for the skill, (e.g. /web-search('apple new CEO') means there is a skill 'web-search')
-2. follow the skill instruction to complete the command and return the result (e.g. const result = /web-search('apple new CEO'))
-
-examples:
-- `/a2ui(result)` — skill **a2ui** in `SKILLS/a2ui/`; use in an **AI stage after** `CONTEXT:` (or `set_context`) has written `context.context.result`, then call the **`render_a2ui_plan`** API tool per the skill (session stores A2UI at finalize). Unlike `*func` virtual calls, this skill is completed by a **registered function tool**, not by generating a shell command that echoes JSON. The `render_a2ui_plan` tool is only available when `/a2ui(...)` exists in the stage script.
+1. search SKILLS/ for the skill, (e.g. /stagehand('apple new CEO') means there is a skill 'stagehand')
+2. follow the skill instruction and call the `browser` API tool (e.g. const result = /stagehand(search, 'apple new CEO'))
 
 #### ~/file-system
 
 Syntax of "~/some-text" means the workspace, it takes the linux's home (~/) syntax sematically, usually means accessing (read/write) the file system, we only access file-system when this syntax presents, and ~/ means our workspace (user's home), use bash command to validate if you have written content correctly if it is a write virtual function
 
+| Path | Scope |
+|------|-------|
+| `~/` | Session scratch (`nixery/`, `plans/`, `task-skills/`, …) — per `sessionId` |
+| `~/data/` | Task-persistent — bind-mounted to `tasks/{taskId}/`; shared across all runs of the same task |
+
 examples:
-- *read(~/knowledges/news-monitor/sources.json) means reading the content of the file at that absolute path
-- *find(~/knowledges/**/*.json) means find all json files recursively under the ~/knowledges folder
-- *save(~/memory.md, new_memory) means saving new memory to the ~/memory.md file
+- Read ~/nixery/get-knowledge/my-extract.md from the session workspace — use the file's full markdown content
+- *save(~/data/hk_observatory_api.md, api_doc) means saving task-durable reference data under ~/data/
+- *save(~/memory.md, new_memory) means saving session-scratch memory to ~/memory.md
 
 ### Instructions
 
@@ -75,24 +81,33 @@ When `*ask_user(...)` is selected, generate `ask_user` tool arguments matching:
 
 ```json
 {
-  "version": "askUser.v1",
-  "kind": "multipleChoice",
-  "title": "Choose one option",
-  "description": "Optional context for user.",
-  "options": [
-    { "id": "a", "label": "Option A" },
-    { "id": "b", "label": "Option B" }
-  ],
-  "allowMultiple": false
+  "version": "askUserBatch.v1",
+  "batchId": "round1",
+  "title": "Choose options",
+  "questions": [
+    {
+      "questionRef": "scope",
+      "kind": "multipleChoice",
+      "title": "Choose one option",
+      "description": "Optional context for user.",
+      "options": [
+        { "id": "a", "label": "Option A" },
+        { "id": "b", "label": "Option B" }
+      ],
+      "allowMultiple": false
+    }
+  ]
 }
 ```
 
 Constraints:
-- at least 2 options
-- non-empty `id` and `label`
-- only `multipleChoice` is supported
+- `questions` length ≥ 1; unique `questionRef` per batch
+- MC: at least 2 options; non-empty `id` and `label`
+- `kind`: `text` or `multipleChoice`
 
 Execution semantics:
-- when an ask_user call resolves, runtime resumes the same stage and replaces inline `/ask-user(...)` with the selected answer value
-- runtime writes the selected value into global context key `ask_user_last_answer`
+- runtime upserts question refs onto `stage.askUser[]` at checkpoint time
+- when an ask_user batch resolves, runtime resumes the same stage and replaces inline refs with answer values
+- runtime writes the answer onto `askUser[].answer` and into context as `ask_user_<id>_answer`
 - `ask_user_last_answer` is scalar only: numeric option ids become numbers, otherwise string
+- on resume, re-run full `stage.logic` from line 1; use `*answer_of(<id>)` to read `ask_user_<id>_answer` from Input context

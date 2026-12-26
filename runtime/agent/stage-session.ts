@@ -1,32 +1,30 @@
 import config from "./config";
 
-import path from "path";
+import type { TAskUserResumeFrom, TModelResponse } from '@/shared/transports/-types';
 
 import {
   parseStageEnvelope,
-  type RenderA2uiPlanToolCallEnvelope,
-  type SetContextToolCallEnvelope,
   type StageEnvelope,
   type StageSessionInput,
-} from "../shared/stage-contract";
+} from "@/shared/stage-contract";
+import { validateYahlStage } from "@/shared/yahl-stage";
 
 import {
   type ChatApiMessage,
   type ChatAssistantMessage,
   type ChatToolCall,
-  parseAskUserToolArguments,
-  parseRagToolArguments,
-  parseRenderA2uiPlanToolArgumentsDetailed,
+  parseBrowserToolArguments,
+  parsePlatformToolArguments,
   parseRunBashToolArguments,
-  parseSetContextToolArguments,
-  askUserArgumentsToEnvelope,
-  ragArgumentsToEnvelope,
-  renderA2uiPlanArgumentsToEnvelope,
-  setContextArgumentsToEnvelope,
-} from "../shared/stage-tools";
-import { buildA2uiTranslatorSystemMessage, buildA2uiTranslatorUserMessage } from "../orchestrator/-utils/a2ui-plan-translator";
+} from "@/shared/stage-tools";
+import { callPlatformSkill } from "@/shared/platform-client";
 
-import { readFileUtf8 } from "./-utils/prompts";
+import { runBrowserCommand } from "./-browser/stagehand-session";
+import { buildBrowserProxyBrief } from "./-browser/browser-proxy-brief";
+import { buildAskUserResumePrompt } from "./-utils/ask-user-resume-prompt";
+import { clipToolContent } from "./-utils/clip-tool-content";
+import { isContextLengthError } from "./-utils/context-length-error";
+import { isOrchestratorHandledTool } from "./-utils/orchestrator-handled-tools";
 
 type BootstrapMessage = {
   content: string;
@@ -34,41 +32,38 @@ type BootstrapMessage = {
 };
 
 type StageRunner = {
-  runCommand: (command: string) => Promise<string>;
+  runCommand: (command: string, timeoutMs?: number) => Promise<string>;
 
   chatWithTools: (
     messages: ChatApiMessage[],
     options?: { temperature?: number },
-  ) => Promise<ChatAssistantMessage>;
+  ) => Promise<ChatAssistantMessage[]>;
+};
+
+export type TLocalToolCallRecord = {
+  call: ChatToolCall;
+  resultContent: string;
+};
+
+export type TLocalToolStartRecord = {
+  call: ChatToolCall;
+  timeoutMs: number;
 };
 
 type StageSessionOptions = {
   maxBashCalls?: number;
   maxTurns?: number;
+  onLocalToolCall?: (record: TLocalToolCallRecord) => Promise<void>;
+  onLocalToolStart?: (record: TLocalToolStartRecord) => Promise<void>;
+  onModelResponse?: (response: TModelResponse) => Promise<void>;
+  prefixMessages?: ChatApiMessage[];
+  requestId?: string;
+  resumeFrom?: TAskUserResumeFrom;
+  resumeMessages?: ChatApiMessage[];
 };
 
-const a2uiStagePattern = /\/a2ui\(\s*([a-zA-Z0-9_.-]+)\s*\)/;
-
-const summarizeNodeShape = (value: unknown): unknown => {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (Array.isArray(value)) {
-    if (!value.length) return [];
-    return [{ item: summarizeNodeShape(value[0]) }];
-  }
-  if (typeof value === "object") {
-    const input = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    Object.keys(input)
-      .sort()
-      .slice(0, 30)
-      .forEach((key) => {
-        out[key] = summarizeNodeShape(input[key]);
-      });
-    return out;
-  }
-  return typeof value;
-};
+export const WARMUP_CONTINUE_NOTE =
+  'Warm-up already ran; do not re-read /opt/skills or ~/task-skills; do not find / for schemas; do not repeat opening reads/binds; execute this Input only';
 
 const toApiMessages = (messages: BootstrapMessage[]): ChatApiMessage[] =>
   messages.map((message) => ({
@@ -87,7 +82,14 @@ export const parseStageSessionInput = (text: string): StageSessionInput | null =
   if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) return null;
 
   const parsed = parsedRaw as Record<string, unknown>;
-  if (typeof parsed.currentStage !== "string") return null;
+  if (!parsed.stage || typeof parsed.stage !== "object" || Array.isArray(parsed.stage)) return null;
+
+  let stage;
+  try {
+    stage = validateYahlStage(parsed.stage);
+  } catch {
+    return null;
+  }
 
   if (!parsed.context) return null;
   if (typeof parsed.context !== 'object') return null;
@@ -98,10 +100,6 @@ export const parseStageSessionInput = (text: string): StageSessionInput | null =
   if (!context.context) return null;
   if (typeof context.context !== 'object') return null;
   if (Array.isArray(context.context)) return null;
-
-  if (!context.stage) return null;
-  if (typeof context.stage !== 'object') return null;
-  if (Array.isArray(context.stage)) return null;
 
   const types = context.types;
   const typesRecord =
@@ -115,11 +113,10 @@ export const parseStageSessionInput = (text: string): StageSessionInput | null =
 
   return {
     context: {
-      context: context.context as Record<string, unknown>,
-      stage: context.stage as Record<string, unknown>,
-      types: typesRecord,
+      context: new Map(Object.entries(context.context as Record<string, unknown>)),
+      types: new Map(Object.entries(typesRecord)),
     },
-    currentStage: parsed.currentStage,
+    stage,
     ...(temperature === undefined ? {} : { temperature }),
   };
 };
@@ -158,15 +155,8 @@ export const normalizeToolCalls = (raw: unknown): ChatToolCall[] | undefined => 
   return out.length > 0 ? out : undefined;
 };
 
-const finalizeEnvelope = (
-  content: string | null,
-  toolEnvelopes: Array<RenderA2uiPlanToolCallEnvelope | SetContextToolCallEnvelope>,
-): StageEnvelope => {
+const finalizeEnvelope = (content: string | null): StageEnvelope => {
   const trimmed = (content ?? "").trim();
-
-  if (toolEnvelopes.length > 0) {
-    return toolEnvelopes;
-  }
 
   if (trimmed) {
     const envelope = parseStageEnvelope(trimmed);
@@ -183,15 +173,36 @@ const finalizeEnvelope = (
   };
 };
 
+const withUsage = (
+  envelope: StageEnvelope,
+  turns: number,
+  bashCalls: number,
+): StageEnvelope => {
+  if (Array.isArray(envelope) || envelope.type !== 'result') {
+    return envelope;
+  }
+
+  return {
+    ...envelope,
+    bashCalls,
+    turns,
+  };
+};
+
+export class MaxTurnsExhaustedError extends Error {
+  readonly maxTurns: number;
+
+  constructor(maxTurns: number) {
+    super(`stage maxTurns exhausted (${maxTurns})`);
+    this.name = 'MaxTurnsExhaustedError';
+    this.maxTurns = maxTurns;
+  }
+}
+
 const toolErrorContent = (message: string) =>
   JSON.stringify({
     error: message,
     ok: false,
-  });
-
-const toolOkContent = () =>
-  JSON.stringify({
-    ok: true,
   });
 
 export const runStageSession = async (
@@ -203,198 +214,304 @@ export const runStageSession = async (
   const maxBashCalls = options.maxBashCalls ?? 24;
   const maxTurns = options.maxTurns ?? 60;
 
-  const toolsMd = await readFileUtf8(path.resolve(config.runtimeRoot, "Tools.md"));
+  const askUserResumePrompt = options.resumeFrom?.batchAnswers.length
+    ? buildAskUserResumePrompt(options.resumeFrom)
+    : '';
 
-  const payload = JSON.stringify(stageInput, null, 2);
-  const a2uiMatch = stageInput.currentStage.match(a2uiStagePattern);
-  const a2uiKey = a2uiMatch?.[1]?.trim();
-  const a2uiRootData = a2uiKey ? stageInput.context.context[a2uiKey] : undefined;
-  const a2uiSchemaSummary =
-    a2uiRootData === undefined ? undefined : JSON.stringify(summarizeNodeShape(a2uiRootData));
-  const a2uiTranslatorMessages: ChatApiMessage[] =
-    a2uiKey
-      ? [
-        {
-          content: buildA2uiTranslatorSystemMessage(),
-          role: "system",
-        },
-        {
-          content: buildA2uiTranslatorUserMessage({
-            dataRef: { key: a2uiKey, scope: "global" },
-            schemaSummary: a2uiSchemaSummary,
-          }),
-          role: "system",
-        },
-      ]
-      : [];
+  const pendingAskUser = stageInput.stage.askUser?.filter((entry) => entry.answer === undefined) ?? [];
+  const askUserHint = pendingAskUser.length
+    ? [
+      'Registered askUser questions (use exact questionRef and title):',
+      ...pendingAskUser.map((entry) => (
+        `- questionRef: "${entry.id}", title: ${JSON.stringify(entry.question)}`
+      )),
+    ].join('\n')
+    : '';
+
+  const payload = JSON.stringify({
+    ...stageInput,
+    context: {
+      context: Object.fromEntries(stageInput.context.context.entries()),
+      types: Object.fromEntries(stageInput.context.types.entries()),
+    },
+  }, null, 2);
+
+  const prefixMessages = options.prefixMessages ?? [];
+  const hasWarmupTranscript = prefixMessages.some((message) => message.role === 'assistant');
+  const warmupPrefix: ChatApiMessage[] = hasWarmupTranscript
+    ? [
+      {
+        content: WARMUP_CONTINUE_NOTE,
+        role: 'user',
+      },
+      ...prefixMessages,
+    ]
+    : prefixMessages;
 
   const stageMessages: ChatApiMessage[] = [
     ...toApiMessages(messages),
-    ...a2uiTranslatorMessages,
+    ...warmupPrefix,
     {
       role: "user",
-      // content: `${toolsMd}\n\nInput:\n${payload}`,
-      content: `\n\nInput:\n${payload}`
+      content: [
+        askUserResumePrompt,
+        askUserHint,
+        `\n\nInput:\n${payload}`,
+      ].filter(Boolean).join('\n'),
     },
+    ...(options.resumeMessages ?? []),
   ];
 
   let bashCalls = 0;
   let turns = 0;
-  const toolEnvelopes: Array<RenderA2uiPlanToolCallEnvelope | SetContextToolCallEnvelope> = [];
-  const invalidRenderArgsAttempts = new Map<string, number>();
-  const maxSameInvalidRenderAttempts = 3;
 
   while (turns < maxTurns) {
-    turns += 1;
+      turns += 1;
 
-    const chatOpts =
-      stageInput.temperature === undefined ? undefined : { temperature: stageInput.temperature };
-    const assistantMessage = await runner.chatWithTools(stageMessages, chatOpts);
-    stageMessages.push(assistantMessage);
+      const chatOpts =
+        stageInput.temperature === undefined ? undefined : { temperature: stageInput.temperature };
 
-    const toolCalls = assistantMessage.tool_calls || [];
+      let assistantMessage;
 
-    for (const call of toolCalls) {
-      const name = call.function.name;
-      const rawArgs = call.function.arguments ?? "";
+      try {
+        assistantMessage = await runner.chatWithTools(stageMessages, chatOpts);
+      } catch (error) {
+        if (isContextLengthError(error)) {
+          const message = error instanceof Error ? error.message : String(error);
 
-      if (name === "run_bash") {
-        const command = parseRunBashToolArguments(rawArgs);
+          console.error(`[agent-daemon] context length exceeded turn=${turns}: ${message}\n`);
 
-        if (!command) {
-          stageMessages.push({
-            content: toolErrorContent("run_bash: invalid or empty command"),
-            role: "tool",
-            tool_call_id: call.id,
-          });
-
-          continue;
+          return withUsage({
+            output: `执行失败 model context length exceeded: ${message.slice(0, 240)}`,
+            type: "result",
+          }, turns, bashCalls);
         }
 
-        if (bashCalls >= maxBashCalls) {
-          stageMessages.push({
-            content: toolErrorContent(`run_bash: exceeded max calls (${maxBashCalls})`),
-            role: "tool",
-            tool_call_id: call.id,
-          });
-
-          continue;
-        }
-
-        bashCalls += 1;
-        const commandResult = await runner.runCommand(command);
-        if (config.debug) {
-          console.log(`[DEBUG] [RUN_BASH] ${command}: ${commandResult}\n`);
-        }
-
-        stageMessages.push({
-          content: commandResult,
-          role: "tool",
-          tool_call_id: call.id,
-        });
-
-        continue;
+        throw error;
       }
 
-      if (name === "rag") {
-        const args = parseRagToolArguments(rawArgs);
-        if (!args) {
-          stageMessages.push({
-            content: toolErrorContent("rag: invalid arguments"),
-            role: "tool",
-            tool_call_id: call.id,
-          });
+      stageMessages.push(...assistantMessage);
 
-          continue;
-        }
+      const toolCalls = assistantMessage.flatMap((message) => message.tool_calls || []);
 
-        return ragArgumentsToEnvelope(args);
-      }
+      for (const call of toolCalls) {
+        const name = call.function.name;
+        const rawArgs = call.function.arguments ?? "";
 
-      if (name === "ask_user") {
-        const args = parseAskUserToolArguments(rawArgs);
-        if (!args) {
-          stageMessages.push({
-            content: toolErrorContent("ask_user: invalid arguments"),
-            role: "tool",
-            tool_call_id: call.id,
-          });
-          continue;
-        }
-        return askUserArgumentsToEnvelope(args);
-      }
+        if (name === "run_bash") {
+          const command = parseRunBashToolArguments(rawArgs);
 
-      if (name === "render_a2ui_plan") {
-        const parsed = parseRenderA2uiPlanToolArgumentsDetailed(rawArgs);
-        if (!parsed.ok) {
-          const signature = `${parsed.issue.code}:${rawArgs}`;
-          const attempts = (invalidRenderArgsAttempts.get(signature) ?? 0) + 1;
-          invalidRenderArgsAttempts.set(signature, attempts);
-          stageMessages.push({
-            content: toolErrorContent(
-              `render_a2ui_plan: ${parsed.issue.code}: ${parsed.issue.message}`,
-            ),
-            role: "tool",
-            tool_call_id: call.id,
-          });
+          if (!command) {
+            stageMessages.push({
+              content: toolErrorContent("run_bash: invalid or empty command"),
+              role: "tool",
+              tool_call_id: call.id,
+            });
 
-          if (attempts >= maxSameInvalidRenderAttempts) {
-            return {
-              output:
-                `执行失败 render_a2ui_plan repeated invalid arguments (${parsed.issue.code}) ` +
-                `${attempts} times: ${parsed.issue.message}`,
-              type: "result",
-            };
+            continue;
           }
 
-          continue;
-        }
-        toolEnvelopes.push(renderA2uiPlanArgumentsToEnvelope(parsed.arguments));
-        stageMessages.push({
-          content: toolOkContent(),
-          role: "tool",
-          tool_call_id: call.id,
-        });
-        continue;
-      }
+          if (bashCalls >= maxBashCalls) {
+            console.warn(
+              `[agent-daemon] maxBashCalls exhausted sessionId=${config.cliOptions.sessionId} `
+              + `requestId=${options.requestId ?? '-'} maxBashCalls=${maxBashCalls}`,
+            );
 
-      if (name === "set_context") {
-        const args = parseSetContextToolArguments(rawArgs);
+            stageMessages.push({
+              content: toolErrorContent(`run_bash: exceeded max calls (${maxBashCalls})`),
+              role: "tool",
+              tool_call_id: call.id,
+            });
 
-        if (!args) {
+            continue;
+          }
+
+          bashCalls += 1;
+          const bashTimeoutMs =
+            stageInput.stage.agentOverrides?.bashTimeoutMs ?? config.bashTimeoutMs;
+          const preview = command.length > 200 ? `${command.slice(0, 200)}…` : command;
+
+          console.log(
+            `[RUN_BASH] start sessionId=${config.cliOptions.sessionId} requestId=${options.requestId ?? '-'} `
+            + `timeoutMs=${bashTimeoutMs} command=${preview}`,
+          );
+          await options.onLocalToolStart?.({ call, timeoutMs: bashTimeoutMs });
+
+          const startedAt = Date.now();
+          const commandResult = await runner.runCommand(command, bashTimeoutMs);
+          const durationMs = Date.now() - startedAt;
+          const timedOut = commandResult.includes('run_bash: timed out after');
+          const resultPreview = commandResult.length > 120
+            ? `${commandResult.slice(0, 120)}…`
+            : commandResult;
+
+          if (timedOut) {
+            console.warn(
+              `[RUN_BASH] timedOut sessionId=${config.cliOptions.sessionId} requestId=${options.requestId ?? '-'} `
+              + `durationMs=${durationMs} command=${preview}`,
+            );
+          }
+
+          console.log(
+            `[RUN_BASH] done sessionId=${config.cliOptions.sessionId} requestId=${options.requestId ?? '-'} `
+            + `durationMs=${durationMs} ${timedOut ? 'timedOut' : 'ok'} command=${preview} `
+            + `resultPreview=${JSON.stringify(resultPreview)}`,
+          );
+
+          if (config.debug) {
+            console.log(`[DEBUG] [RUN_BASH] done durationMs=${durationMs} command=${preview}`);
+          }
+
           stageMessages.push({
-            content: toolErrorContent("set_context: invalid arguments"),
+            content: commandResult,
             role: "tool",
             tool_call_id: call.id,
           });
 
+          await options.onLocalToolCall?.({ call, resultContent: commandResult });
+
           continue;
         }
 
-        toolEnvelopes.push(setContextArgumentsToEnvelope(args));
+        if (name === "browser") {
+          const browserArgs = parseBrowserToolArguments(rawArgs);
+
+          if (!browserArgs) {
+            stageMessages.push({
+              content: toolErrorContent("browser: invalid arguments"),
+              role: "tool",
+              tool_call_id: call.id,
+            });
+
+            continue;
+          }
+
+          const urlPreview = browserArgs.url?.trim()
+            ? (browserArgs.url.length > 200
+              ? `${browserArgs.url.slice(0, 200)}…`
+              : browserArgs.url)
+            : undefined;
+          const instructionPreview = browserArgs.instruction?.trim()
+            ? (browserArgs.instruction.length > 120
+              ? `${browserArgs.instruction.slice(0, 120)}…`
+              : browserArgs.instruction)
+            : undefined;
+
+          console.log(
+            `[BROWSER] start mode=${browserArgs.mode}`
+            + (urlPreview ? ` url=${urlPreview}` : "")
+            + (instructionPreview ? ` instruction=${JSON.stringify(instructionPreview)}` : ""),
+          );
+
+          const browserStartedAt = Date.now();
+          const browserResult = await runBrowserCommand(browserArgs, {
+            proxyBrief: buildBrowserProxyBrief({ args: browserArgs }),
+            requestId: options.requestId,
+            sessionId: config.cliOptions.sessionId,
+            stagehand: stageInput.stage.stagehand,
+          });
+          const browserDurationMs = Date.now() - browserStartedAt;
+
+          console.log(
+            `[BROWSER] done mode=${browserArgs.mode} durationMs=${browserDurationMs} ok=${browserResult.ok}`
+            + (browserResult.ok ? "" : ` error=${JSON.stringify(browserResult.error)}`),
+          );
+
+          if (config.debug) {
+            console.log(`[DEBUG] [BROWSER] ${browserArgs.mode}: ${JSON.stringify(browserResult)}\n`);
+          }
+
+          const browserContent = clipToolContent(JSON.stringify(browserResult));
+
+          stageMessages.push({
+            content: browserContent,
+            role: "tool",
+            tool_call_id: call.id,
+          });
+
+          await options.onLocalToolCall?.({ call, resultContent: browserContent });
+
+          continue;
+        }
+
+        if (name === "platform") {
+          const platformArgs = parsePlatformToolArguments(rawArgs);
+
+          if (!platformArgs) {
+            stageMessages.push({
+              content: toolErrorContent("platform: invalid arguments"),
+              role: "tool",
+              tool_call_id: call.id,
+            });
+
+            continue;
+          }
+
+          const platformResult = await callPlatformSkill(
+            platformArgs.skill,
+            platformArgs.args,
+            config.cliOptions.sessionId,
+            options.requestId,
+          );
+
+          const platformContent = JSON.stringify(platformResult);
+
+          stageMessages.push({
+            content: platformContent,
+            role: "tool",
+            tool_call_id: call.id,
+          });
+
+          await options.onLocalToolCall?.({ call, resultContent: platformContent });
+
+          continue;
+        }
+
+        if (isOrchestratorHandledTool(name)) {
+          continue;
+        }
+
         stageMessages.push({
-          content: toolOkContent(),
+          content: toolErrorContent(`unknown tool: ${name}`),
           role: "tool",
           tool_call_id: call.id,
         });
-
-        continue;
       }
 
-      stageMessages.push({
-        content: toolErrorContent(`unknown tool: ${name}`),
-        role: "tool",
-        tool_call_id: call.id,
-      });
+      const gotoCall = toolCalls.find((call) => call.function.name === "goto_stage");
+
+      if (gotoCall) {
+        const gotoResult = [...stageMessages].reverse().find(
+          (message) => message.role === "tool" && message.tool_call_id === gotoCall.id,
+        );
+        const content = gotoResult && "content" in gotoResult
+          ? String(gotoResult.content)
+          : "";
+
+        try {
+          const parsed = JSON.parse(content) as { ok?: unknown; transfer?: unknown };
+
+          if (parsed.ok === true && parsed.transfer === true) {
+            console.log(`[agent-daemon] stage finalize turn=${turns} goto_stage transfer\n`);
+
+            return withUsage(finalizeEnvelope(""), turns, bashCalls);
+          }
+        } catch {
+          // fall through — invalid/error result continues the stage
+        }
+      }
+
+      if (toolCalls.length > 0) continue;
+
+      console.log(`[agent-daemon] stage finalize turn=${turns} toolCalls=0\n`);
+
+      return withUsage(finalizeEnvelope(assistantMessage.at(-1)?.content || ''), turns, bashCalls);
     }
 
-    if (toolCalls.length > 0) continue;
+    console.warn(
+      `[agent-daemon] maxTurns exhausted sessionId=${config.cliOptions.sessionId} `
+      + `requestId=${options.requestId ?? '-'} maxTurns=${maxTurns}`,
+    );
 
-    return finalizeEnvelope(assistantMessage.content, toolEnvelopes);
-  }
-
-  return {
-    output: `执行失败 stage对话轮次超过限制 ${maxTurns}`,
-    type: "result",
-  };
+    throw new MaxTurnsExhaustedError(maxTurns);
 };

@@ -1,15 +1,11 @@
 import type OpenAI from "openai";
 
-import { parseA2uiPlanV1Detailed, type A2uiPlanParseIssueCode } from "./a2ui-plan";
 import {
-  CONTEXT_SET_OPERATIONS,
   CONTEXT_SCOPES,
   AskUserToolCallEnvelope,
-  RagToolCallEnvelope,
-  type ContextScope,
-  type RenderA2uiPlanToolCallEnvelope,
   type SetContextToolCallEnvelope,
 } from "./stage-contract";
+import { parseAskUserBatchToolArguments } from "./ask-user-batch";
 
 export type ChatToolCall = {
   function: {
@@ -44,57 +40,66 @@ export type ChatApiMessage =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
-const isScope = (value: unknown): value is ContextScope =>
-  typeof value === "string" && CONTEXT_SCOPES.includes(value as ContextScope);
-
-const isSetOperation = (value: unknown): value is SetContextToolArguments["operation"] =>
-  typeof value === "string" &&
-  CONTEXT_SET_OPERATIONS.includes(value as SetContextToolArguments["operation"]);
-
 export type SetContextToolArguments = SetContextToolCallEnvelope["arguments"];
-export type RenderA2uiPlanToolArgumentsParseIssue = {
-  code: A2uiPlanParseIssueCode | "INVALID_JSON" | "INVALID_ROOT" | "INVALID_VERSION" | "INVALID_DATA_REF";
-  message: string;
+
+export const BROWSER_MODES = ["goto", "act", "extract", "observe"] as const;
+
+export type TBrowserMode = (typeof BROWSER_MODES)[number];
+
+export type BrowserToolArguments = {
+  instruction: string;
+  mode: TBrowserMode;
+  schema?: Record<string, unknown>;
+  url?: string;
 };
-
-export type RenderA2uiPlanToolArgumentsParseResult =
-  | { issue: RenderA2uiPlanToolArgumentsParseIssue; ok: false }
-  | { arguments: RenderA2uiPlanToolCallEnvelope["arguments"]; ok: true };
-
-const RENDER_A2UI_PLAN_MODES = ["append", "replace"] as const;
-type RenderA2uiPlanMode = (typeof RENDER_A2UI_PLAN_MODES)[number];
-const isRenderA2uiPlanMode = (value: unknown): value is RenderA2uiPlanMode =>
-  typeof value === "string" && RENDER_A2UI_PLAN_MODES.includes(value as RenderA2uiPlanMode);
 
 export const STAGE_TOOLS = [
   {
     function: {
       description:
-        "Ask user a structured multiple-choice question. Use this when you need a human decision before continuing.",
+        "Read /opt/skills/ask-user/SKILL.md first. Pause for a user question batch (askUserBatch.v1).",
       name: "ask_user",
       parameters: {
         properties: {
-          allowMultiple: { type: "boolean" },
+          batchId: {
+            description: 'Unique id for this question batch, e.g. "stage1_round1".',
+            type: "string",
+          },
           description: { type: "string" },
-          kind: { enum: ["multipleChoice"], type: "string" },
-          maxChoices: { type: "number" },
-          minChoices: { type: "number" },
-          options: {
+          questions: {
             items: {
               properties: {
+                allowMultiple: { type: "boolean" },
                 description: { type: "string" },
-                id: { type: "string" },
-                label: { type: "string" },
+                kind: { enum: ["text", "multipleChoice"], type: "string" },
+                maxChoices: { type: "number" },
+                minChoices: { type: "number" },
+                options: {
+                  items: {
+                    properties: {
+                      description: { type: "string" },
+                      id: { type: "string" },
+                      label: { type: "string" },
+                    },
+                    required: ["id", "label"],
+                    type: "object",
+                  },
+                  type: "array",
+                },
+                placeholder: { type: "string" },
+                questionRef: { type: "string" },
+                title: { type: "string" },
               },
-              required: ["id", "label"],
+              required: ["questionRef", "kind", "title"],
               type: "object",
             },
+            minItems: 1,
             type: "array",
           },
           title: { type: "string" },
-          version: { enum: ["askUser.v1"], type: "string" },
+          version: { enum: ["askUserBatch.v1"], type: "string" },
         },
-        required: ["version", "kind", "title", "options"],
+        required: ["version", "batchId", "title", "questions"],
         type: "object",
       },
     },
@@ -103,7 +108,61 @@ export const STAGE_TOOLS = [
   {
     function: {
       description:
-        "Run a single shell command inside the agent container. Use for listing files, reading paths under /opt/skills, etc. Do not use for persisting context. Do not use echo/printf to fake other API tools (e.g. render_a2ui_plan); call those tools by name instead.",
+        "Jump to a labeled stage in this stage's goto list (/stage(id)). Requires a non-empty reason. On success this stage ends without verify.",
+      name: "goto_stage",
+      parameters: {
+        properties: {
+          reason: {
+            description: "Why this jump is needed (injected as stage_goto_reason on the target stage).",
+            type: "string",
+          },
+          stageId: {
+            description: "Authoring id of the target stage (must match a declared /stage(id) goto entry).",
+            type: "string",
+          },
+        },
+        required: ["stageId", "reason"],
+        type: "object",
+      },
+    },
+    type: "function" as const,
+  },
+  {
+    function: {
+      description:
+        "Read /opt/skills/stagehand/SKILL.md first. Stagehand goto/act/extract/observe (explore/recovery). For replayable ops prefer echo|node ~/data/scripts via yahl-browser. Pass url only with goto. Returns JSON { ok, data } or { ok: false, error }.",
+      name: "browser",
+      parameters: {
+        properties: {
+          instruction: {
+            description: "Natural language instruction for act, extract, or observe; or a short navigate note for goto.",
+            type: "string",
+          },
+          mode: {
+            description: "Stagehand operation mode. Use goto to navigate; act/extract/observe operate on the current page.",
+            enum: [...BROWSER_MODES],
+            type: "string",
+          },
+          schema: {
+            description: "JSON Schema for structured extract (extract mode only).",
+            type: "object",
+          },
+          url: {
+            description:
+              "Required for goto only. Omit for act, extract, and observe — passing url on those modes reloads the page.",
+            type: "string",
+          },
+        },
+        required: ["mode", "instruction"],
+        type: "object",
+      },
+    },
+    type: "function" as const,
+  },
+  {
+    function: {
+      description:
+        "One shell command. List/read /opt/skills and ~/task-skills; curl only for documented workspace HTTP APIs. Not for persisting context or faking other tools.",
       name: "run_bash",
       parameters: {
         properties: {
@@ -121,8 +180,8 @@ export const STAGE_TOOLS = [
   {
     function: {
       description:
-        "Persist a key-value pair to orchestrator runtime. scope global is shared across stages; scope stage is reset each stage; scope types is the type-definition bucket, shared across stages, always present in the agent input payload.",
-      name: "set_context",
+        "Append onto a context array (or pair non-array values). scope global is shared across stages; types is the type-definition bucket. Use instead of set_context when accumulating list items.",
+      name: "extend_context",
       parameters: {
         properties: {
           key: {
@@ -134,9 +193,30 @@ export const STAGE_TOOLS = [
             enum: [...CONTEXT_SCOPES],
             type: "string",
           },
-          operation: {
-            description: "Context write strategy. set overwrites; extend stores [oldValue, newValue].",
-            enum: [...CONTEXT_SET_OPERATIONS],
+          value: {
+            description: "Any JSON-serializable value to append.",
+          },
+        },
+        required: ["scope", "key", "value"],
+        type: "object",
+      },
+    },
+    type: "function" as const,
+  },
+  {
+    function: {
+      description:
+        "Overwrite a key-value pair. scope global is shared across stages; types is the type-definition bucket. To append onto arrays use extend_context.",
+      name: "set_context",
+      parameters: {
+        properties: {
+          key: {
+            description: "Non-empty string key.",
+            type: "string",
+          },
+          scope: {
+            description: "Target bucket.",
+            enum: [...CONTEXT_SCOPES],
             type: "string",
           },
           value: {
@@ -152,32 +232,25 @@ export const STAGE_TOOLS = [
   {
     function: {
       description:
-        "Perform a RAG operation on a file. Use for searching for information in a file.",
-      name: "rag",
+        "Read /opt/skills/platform/SKILL.md first. /platform(...) against the session API. Returns JSON { ok, data } or { ok: false, error }.",
+      name: "platform",
       parameters: {
         properties: {
-          lookingFor: {
-            description: "The content description of what we want to extract.",
-            type: "string",
+          args: {
+            description: "Skill-specific arguments object.",
+            type: "object",
           },
-          chunkSize: {
-            description: "The size of each chunk to read from the file.",
-            type: "number",
-          },
-          tmp_file_path: {
-            description: "The path to the temporary file to read from.",
-            type: "string",
-          },
-          byteLength: {
-            description: "The length of the file in bytes.",
-            type: "number",
-          },
-          context_key: {
-            description: "The key to store the result in the context.",
+          skill: {
+            description: "Platform skill name.",
+            enum: [
+              "dispatch-task-run",
+              "propose-notification",
+              "propose-knowledge-transfer",
+            ],
             type: "string",
           },
         },
-        required: ["lookingFor", "chunkSize", "tmp_file_path", "byteLength", "context_key"],
+        required: ["skill"],
         type: "object",
       },
     },
@@ -186,36 +259,20 @@ export const STAGE_TOOLS = [
   {
     function: {
       description:
-        "Emit A2UI v0.8 surfaces from structured context data using a compact plan (bindings are JSON pointers). Invoke this function tool directly after canonical JSON exists at dataRef (e.g. via set_context or CONTEXT). Do not emit via run_bash or echo. Multiple successful calls are merged per surface and stored on the session at finalize. Does not duplicate large payloads.",
-      name: "render_a2ui_plan",
+        "Read /opt/skills/nixery/SKILL.md first. /nixery(defId, …) inline abilities. Returns JSON { ok, data } or { ok: false, error }.",
+      name: "nixery",
       parameters: {
         properties: {
-          dataRef: {
-            description: "Where the canonical JSON value lives (global=context bucket, stage=per-stage, types=types bucket).",
-            properties: {
-              key: { type: "string" },
-              scope: { enum: [...CONTEXT_SCOPES], type: "string" },
-            },
-            required: ["scope", "key"],
+          args: {
+            description: "Def-specific arguments object (topic, key, value, purpose, dryRun, …).",
             type: "object",
           },
-          mode: {
-            description: "Optional merge mode. replace overwrites target surface; append keeps prior envelopes and adds new ones.",
-            enum: [...RENDER_A2UI_PLAN_MODES],
+          defId: {
+            description: "Nixery ability id (globally unique under server/nixery/{plugin}/).",
             type: "string",
           },
-          plan: {
-            description:
-              "a2uiPlan.v1: surfaceId, ui_kind (summary_card|metric_cards|list_cards|detail_card|table), bindings map of slot->JSON pointer, optional column_bindings for table, optional limits.maxItems.",
-            type: "object",
-          },
-          surfaceId: {
-            description: "Optional A2UI surface id; defaults to YAHL stage id when omitted.",
-            type: "string",
-          },
-          version: { enum: ["renderA2uiPlan.v1"], type: "string" },
         },
-        required: ["version", "dataRef", "plan"],
+        required: ["defId"],
         type: "object",
       },
     },
@@ -223,7 +280,9 @@ export const STAGE_TOOLS = [
   },
 ];
 
-export const parseSetContextToolArguments = (raw: string): SetContextToolArguments | null => {
+export const parseNixeryToolArguments = (
+  raw: string,
+): { args: Record<string, unknown>; defId: string } | null => {
   let parsed: unknown;
 
   try {
@@ -233,20 +292,19 @@ export const parseSetContextToolArguments = (raw: string): SetContextToolArgumen
   }
 
   if (!isRecord(parsed)) return null;
-  if (!isScope(parsed.scope)) return null;
-  if (parsed.operation !== undefined && !isSetOperation(parsed.operation)) return null;
-  if (typeof parsed.key !== "string") return null;
-  if (!parsed.key.trim()) return null;
+  if (typeof parsed.defId !== 'string' || !parsed.defId.trim()) return null;
+
+  const args = isRecord(parsed.args) ? parsed.args : {};
 
   return {
-    key: parsed.key,
-    operation: parsed.operation === undefined ? "set" : parsed.operation,
-    scope: parsed.scope,
-    value: parsed.value,
+    args,
+    defId: parsed.defId.trim(),
   };
 };
 
-export const parseRagToolArguments = (raw: string): RagToolCallEnvelope["arguments"] | null => {
+export const parsePlatformToolArguments = (
+  raw: string,
+): { args: Record<string, unknown>; skill: string } | null => {
   let parsed: unknown;
 
   try {
@@ -256,23 +314,13 @@ export const parseRagToolArguments = (raw: string): RagToolCallEnvelope["argumen
   }
 
   if (!isRecord(parsed)) return null;
-  if (typeof parsed.lookingFor !== "string") return null;
-  if (!parsed.lookingFor.trim()) return null;
-  if (typeof parsed.chunkSize !== "number") return null;
-  if (parsed.chunkSize <= 0) return null;
-  if (typeof parsed.tmp_file_path !== "string") return null;
-  if (!parsed.tmp_file_path.trim()) return null;
-  if (typeof parsed.byteLength !== "number") return null;
-  if (parsed.byteLength <= 0) return null;
-  if (typeof parsed.context_key !== "string") return null;
-  if (!parsed.context_key.trim()) return null;
+  if (typeof parsed.skill !== 'string' || !parsed.skill.trim()) return null;
+
+  const args = isRecord(parsed.args) ? parsed.args : {};
 
   return {
-    lookingFor: parsed.lookingFor,
-    chunkSize: parsed.chunkSize,
-    tmp_file_path: parsed.tmp_file_path,
-    byteLength: parsed.byteLength,
-    context_key: parsed.context_key,
+    args,
+    skill: parsed.skill.trim(),
   };
 };
 
@@ -292,142 +340,56 @@ export const parseRunBashToolArguments = (raw: string): string | null => {
   return parsed.command;
 };
 
-export const parseAskUserToolArguments = (
-  raw: string,
-): AskUserToolCallEnvelope["arguments"] | null => {
+export const parseBrowserToolArguments = (raw: string): BrowserToolArguments | null => {
   let parsed: unknown;
+
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
     return null;
   }
+
   if (!isRecord(parsed)) return null;
-  if (parsed.version !== "askUser.v1" || parsed.kind !== "multipleChoice") return null;
-  if (typeof parsed.title !== "string" || !parsed.title.trim()) return null;
-  if (!Array.isArray(parsed.options) || parsed.options.length < 2) return null;
-  const options = parsed.options
-    .filter((option) => isRecord(option))
-    .map((option) => ({
-      description: typeof option.description === "string" ? option.description : undefined,
-      id: typeof option.id === "string" ? option.id.trim() : "",
-      label: typeof option.label === "string" ? option.label.trim() : "",
-    }))
-    .filter((option) => option.id && option.label);
-  if (options.length < 2) return null;
+  if (typeof parsed.mode !== "string") return null;
+  if (!BROWSER_MODES.includes(parsed.mode as TBrowserMode)) return null;
+  if (typeof parsed.instruction !== "string") return null;
+  if (!parsed.instruction.trim()) return null;
+
+  const url = typeof parsed.url === "string" && parsed.url.trim() ? parsed.url.trim() : undefined;
+  const schema = isRecord(parsed.schema) ? parsed.schema : undefined;
+
+  if (parsed.mode === "goto" && !url) return null;
+  if (parsed.mode !== "goto" && url) return null;
+
   return {
-    allowMultiple: Boolean(parsed.allowMultiple),
-    description: typeof parsed.description === "string" ? parsed.description : undefined,
-    kind: "multipleChoice",
-    maxChoices: typeof parsed.maxChoices === "number" ? parsed.maxChoices : undefined,
-    minChoices: typeof parsed.minChoices === "number" ? parsed.minChoices : undefined,
-    options,
-    title: parsed.title.trim(),
-    version: "askUser.v1",
+    instruction: parsed.instruction.trim(),
+    mode: parsed.mode as TBrowserMode,
+    ...(schema === undefined ? {} : { schema }),
+    ...(url === undefined ? {} : { url }),
   };
 };
 
-export const setContextArgumentsToEnvelope = (
-  arguments_: SetContextToolArguments,
-): SetContextToolCallEnvelope => ({
-  arguments: arguments_,
-  tool: "set_context",
-  type: "tool_call",
-});
-
-export const ragArgumentsToEnvelope = (
-  arguments_: RagToolCallEnvelope["arguments"],
-): RagToolCallEnvelope => ({
-  arguments: arguments_,
-  tool: "rag",
-  type: "tool_call",
-});
-
-export const askUserArgumentsToEnvelope = (
-  arguments_: AskUserToolCallEnvelope["arguments"],
-): AskUserToolCallEnvelope => ({
-  arguments: arguments_,
-  tool: "ask_user",
-  type: "tool_call",
-});
-
-export const parseRenderA2uiPlanToolArguments = (
+export const parseAskUserToolArguments = (
   raw: string,
-): RenderA2uiPlanToolCallEnvelope["arguments"] | null => {
-  const parsed = parseRenderA2uiPlanToolArgumentsDetailed(raw);
-  return parsed.ok ? parsed.arguments : null;
-};
+): AskUserToolCallEnvelope["arguments"] | null => parseAskUserBatchToolArguments(raw);
 
-export const parseRenderA2uiPlanToolArgumentsDetailed = (
+export const parseGotoStageToolArguments = (
   raw: string,
-): RenderA2uiPlanToolArgumentsParseResult => {
+): { reason: string; stageId: string } | null => {
   let parsed: unknown;
+
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch {
-    return {
-      issue: { code: "INVALID_JSON", message: "arguments must be valid JSON" },
-      ok: false,
-    };
-  }
-  if (!isRecord(parsed)) {
-    return {
-      issue: { code: "INVALID_ROOT", message: "arguments must be an object" },
-      ok: false,
-    };
-  }
-  if (parsed.version !== "renderA2uiPlan.v1") {
-    return {
-      issue: { code: "INVALID_VERSION", message: "version must be renderA2uiPlan.v1" },
-      ok: false,
-    };
-  }
-  const planParsed = parseA2uiPlanV1Detailed(parsed.plan);
-  if (!planParsed.ok) {
-    return {
-      issue: { code: planParsed.issueCode, message: planParsed.message },
-      ok: false,
-    };
-  }
-  const dr = parsed.dataRef;
-  if (!isRecord(dr) || !isScope(dr.scope) || typeof dr.key !== "string" || !dr.key.trim()) {
-    return {
-      issue: {
-        code: "INVALID_DATA_REF",
-        message: "dataRef requires valid scope and non-empty key",
-      },
-      ok: false,
-    };
-  }
-  const modeRaw = parsed.mode;
-  const modeCandidate = modeRaw === undefined || modeRaw === null ? "replace" : modeRaw;
-  if (!isRenderA2uiPlanMode(modeCandidate)) {
-    return {
-      issue: {
-        code: "INVALID_ROOT",
-        message: "mode must be append or replace",
-      },
-      ok: false,
-    };
+    return null;
   }
 
-  const mode = modeCandidate;
+  if (!isRecord(parsed)) return null;
+  if (typeof parsed.stageId !== "string" || !parsed.stageId.trim()) return null;
+  if (typeof parsed.reason !== "string" || !parsed.reason.trim()) return null;
 
   return {
-    arguments: {
-      dataRef: { key: dr.key.trim(), scope: dr.scope },
-      mode,
-      plan: planParsed.plan,
-      surfaceId: typeof parsed.surfaceId === "string" ? parsed.surfaceId.trim() : undefined,
-      version: "renderA2uiPlan.v1",
-    },
-    ok: true,
+    reason: parsed.reason.trim(),
+    stageId: parsed.stageId.trim(),
   };
 };
-
-export const renderA2uiPlanArgumentsToEnvelope = (
-  arguments_: RenderA2uiPlanToolCallEnvelope["arguments"],
-): RenderA2uiPlanToolCallEnvelope => ({
-  arguments: arguments_,
-  tool: "render_a2ui_plan",
-  type: "tool_call",
-});
